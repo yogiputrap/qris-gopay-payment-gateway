@@ -56,6 +56,39 @@ API Gateway self-hosted berbasis Node.js untuk otomatisasi cek transaksi dan cet
 
 ---
 
+## 📱 Tampilan Frontend
+
+Halaman pembeli siap pakai, dioptimalkan untuk layar ponsel. Semua tampilan ada di satu URL (`/qr/<kode>`) dan berganti otomatis sesuai status pembayaran.
+
+<p align="center">
+  <img src="docs/mockups/showcase.png" alt="Mockup halaman pembayaran QRIS, pembayaran berhasil, kedaluwarsa, dan dibatalkan" width="100%" />
+</p>
+
+<table>
+  <tr>
+    <th align="center">💳 Pembayaran QRIS</th>
+    <th align="center">✅ Pembayaran Berhasil</th>
+    <th align="center">⏰ Kedaluwarsa</th>
+    <th align="center">❌ Dibatalkan</th>
+  </tr>
+  <tr>
+    <td><img src="docs/mockups/pembayaran.png" alt="Halaman pembayaran QRIS" width="200" /></td>
+    <td><img src="docs/mockups/sukses.png" alt="Resi pembayaran berhasil" width="200" /></td>
+    <td><img src="docs/mockups/kedaluwarsa.png" alt="Halaman waktu pembayaran habis" width="200" /></td>
+    <td><img src="docs/mockups/dibatalkan.png" alt="Halaman pembayaran dibatalkan" width="200" /></td>
+  </tr>
+  <tr>
+    <td valign="top">QR dinamis, nama merchant & NMID, nominal, hitung mundur 5 menit, tombol bagikan/unduh QR, dan cek status manual.</td>
+    <td valign="top">Resi lengkap: ID transaksi & order GoPay, penerbit, waktu bayar, watermark <b>LUNAS</b>, dan tombol cetak/simpan.</td>
+    <td valign="top">Nominal disembunyikan agar tidak dikira tagihan aktif. Tombol <i>"Saya sudah bayar"</i> tetap bisa memverifikasi pembayaran sebelum batas waktu.</td>
+    <td valign="top">Tampilan sudah tersedia untuk status <code>CANCELLED</code>/<code>FAILED</code>. Gateway belum mengirim status ini karena API GoPay hanya membaca mutasi sukses.</td>
+  </tr>
+</table>
+
+> Mockup memakai **data demo** (merchant, NMID, dan ID transaksi fiktif). QR pada gambar bukan QRIS sungguhan dan tidak bisa dipakai membayar.
+
+---
+
 ## 💻 Persyaratan System
 
 - **VPS / Dedicated Server** dengan Linux (Ubuntu 20.04/22.04, Debian, AlmaLinux, dll) & Node.js ≥ 18.
@@ -282,6 +315,144 @@ Kamu bisa mengakses endpoint health melalui URL server Pterodactyl kamu (misal: 
 
 ---
 
+## 🔄 Alur Sistem (Flowchart)
+
+Diagram di bawah memakai [Mermaid](https://mermaid.js.org/) dan tampil otomatis di GitHub/GitLab.
+
+### 1. Gambaran Besar: Dari Order sampai Resi
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Toko as Backend Toko
+    participant GW as Gateway (server.js)
+    participant Pembeli as Pembeli (Browser)
+    participant App as E-Wallet / M-Banking
+    participant GoPay as API GoPay Merchant
+
+    Toko->>GW: POST /create-qris {amount} + X-Api-Key
+    GW->>GW: Cek nominal unik, buat QRIS dinamis, simpan checkout
+    GW-->>Toko: qris_id, trx_id, qris_url, amount (final), base_amount, unique_code
+    Toko-->>Pembeli: Kirim / redirect ke qris_url
+    Pembeli->>GW: GET /qr/:id lalu GET /api/checkout/:id
+    GW-->>Pembeli: Halaman checkout (QR, nominal, timer 5 menit)
+    Pembeli->>App: Scan QR & bayar sesuai nominal final
+    App->>GoPay: Dana masuk ke merchant (SETTLEMENT)
+    Pembeli->>GW: Klik "Cek status pembayaran" → GET /api/qr-status/:id
+    GW->>GoPay: Ambil mutasi transaksi (merchant-analytics)
+    GoPay-->>GW: Daftar transaksi
+    GW->>GW: Cocokkan nominal + waktu + status, klaim transaksi
+    GW-->>Pembeli: PAID → tampil resi (URL tetap sama)
+    Toko->>GW: (Opsional) GET /api/qr-status/:id untuk update order
+```
+
+> Tidak ada polling otomatis: GoPay hanya dipanggil saat tombol cek ditekan (atau saat backend toko memanggil endpoint status), agar sesi merchant tidak terdeteksi sebagai bot.
+
+### 2. Pembuatan QRIS (`/create-qris`) + Nominal Unik Hybrid
+
+```mermaid
+flowchart TD
+    A([Request /create-qris]) --> B{API Key valid?}
+    B -- Tidak --> B1[401 Autentikasi gagal]
+    B -- Ya --> C{"amount bilangan bulat > 0?"}
+    C -- Tidak --> C1["400 Nominal tidak valid<br/>(tolak 100.5, 1e3, abc, 0, negatif)"]
+    C -- Ya --> D{QRIS_STATIC ada di .env?}
+    D -- Tidak --> D1[500 QRIS_STATIC belum dikonfigurasi]
+    D -- Ya --> E["Kumpulkan nominal terpakai:<br/>checkout status ≠ PAID<br/>dan belum kedaluwarsa"]
+    E --> F["slot = 0"]
+    F --> G["kandidat = amount + slot × Rp100"]
+    G --> H{kandidat terpakai?}
+    H -- Tidak --> J["Nominal final = kandidat<br/>unique_code = slot × 100"]
+    H -- Ya --> I{"slot < 19?"}
+    I -- Ya --> I1[slot + 1] --> G
+    I -- Tidak --> I2["409 Terlalu banyak checkout aktif<br/>dengan nominal ini"]
+    J --> K["Buat QRIS dinamis:<br/>Tag 01 → 12, Tag 54 = nominal final,<br/>hitung ulang CRC16"]
+    K --> L{QR berhasil dibuat?}
+    L -- Tidak --> L1[500 Gagal membuat QRIS]
+    L -- Ya --> M["Buat qris_id acak 128-bit<br/>& trx_id acak"]
+    M --> N["Simpan checkout PENDING<br/>ke memori + .checkout-state.json"]
+    N --> O(["200: qris_url, amount, base_amount,<br/>unique_code, expires_at (+5 menit)"])
+```
+
+Contoh: checkout aktif Rp10.000 sudah ada → request Rp10.000 berikutnya jadi **Rp10.100**, lalu **Rp10.200**, dst. Setelah checkout lunas atau lewat 5 menit, nominalnya bisa dipakai lagi tanpa tambahan.
+
+### 3. Cek Status (`/api/qr-status/:id`)
+
+```mermaid
+flowchart TD
+    A([GET /api/qr-status/:id]) --> B{Checkout ditemukan?}
+    B -- Tidak --> B1[NOT_FOUND]
+    B -- Ya --> C{Status sudah PAID?}
+    C -- Ya --> C1["PAID + detail transaksi<br/>(tanpa memanggil GoPay)"]
+    C -- Tidak --> D[verifyPayment ke API GoPay]
+    D -- Error / gangguan --> D1["success: false<br/>(halaman: Status belum dapat diperiksa)"]
+    D -- Cocok --> E["Tandai PAID, simpan transaksi,<br/>tulis .checkout-state.json"] --> E1[PAID]
+    D -- Tidak cocok --> F{Sudah lewat batas waktu?}
+    F -- Ya --> F1[EXPIRED]
+    F -- Tidak --> F2[PENDING]
+```
+
+### 4. Pencocokan Pembayaran (`verifyPayment`)
+
+```mermaid
+flowchart TD
+    A([verifyPayment]) --> B["Ambil 20 mutasi terbaru dari GoPay<br/>rentang: dibuat → min(sekarang, batas waktu)"]
+    B --> C{Respons 401?}
+    C -- Ya --> C1[Refresh sesi otomatis] --> C2{Berhasil?}
+    C2 -- Ya --> B
+    C2 -- Tidak --> C3[Lempar error]
+    C -- Tidak --> D[Periksa tiap transaksi]
+    D --> E{"Ada ID transaksi?<br/>gross_amount = nominal final × 100 (sen)?<br/>waktu di dalam rentang checkout?<br/>status SETTLEMENT / CAPTURE?"}
+    E -- Tidak --> N{Masih ada transaksi lain?}
+    E -- Ya --> F{Sudah diklaim?}
+    F -- Belum --> G[Klaim untuk checkout ini] --> R([Kembalikan transaksi])
+    F -- "Diklaim checkout ini" --> R
+    F -- "Diklaim checkout lain" --> N
+    N -- Ya --> D
+    N -- Tidak --> X([null = belum ada pembayaran])
+```
+
+> Satu transaksi GoPay hanya bisa melunasi satu checkout. Nominal unik mencegah dua checkout aktif menunggu nominal yang sama, sehingga pembayaran tidak tertukar.
+
+### 5. Tampilan Halaman Checkout (`/qr/:id`)
+
+Satu URL untuk semua status; isi halaman berubah sesuai data dari server.
+
+```mermaid
+flowchart TD
+    A([Buka /qr/:id]) --> B["GET /api/checkout/:id"]
+    B -- PENDING --> C["Checkout<br/>QR + nominal + timer"]
+    B -- PAID --> R["Resi<br/>detail transaksi + watermark LUNAS"]
+    B -- EXPIRED --> K["Kedaluwarsa<br/>tanpa nominal"]
+    B -- 404 --> T[Tidak ditemukan]
+    B -- Gangguan --> U[Belum dapat diperiksa]
+
+    C -- Klik Cek status --> S{Hasil cek}
+    S -- PAID --> R
+    S -- PENDING --> C1[Pesan: pembayaran belum ditemukan] --> C
+    S -- EXPIRED --> K
+    S -- Gagal / error --> U
+    C -- Timer habis --> K
+
+    K -- Klik Saya sudah bayar --> S2{Ada pembayaran<br/>sebelum batas waktu?}
+    S2 -- Ya --> R
+    S2 -- Tidak --> K
+
+    U -- Klik Periksa kembali --> B
+```
+
+| Tampilan | Kapan muncul | Isi utama |
+|---|---|---|
+| **Checkout** | Belum dibayar & masih dalam 5 menit | QR, nominal final, timer, tombol cek, bagikan/unduh |
+| **Resi** | Pembayaran terverifikasi | Nominal, ID transaksi GoPay, order ID, penerbit, waktu, watermark LUNAS, tombol cetak |
+| **Kedaluwarsa** | Lewat 5 menit tanpa pembayaran terverifikasi | Tanpa nominal, tombol "Saya sudah bayar, cek status" |
+| **Belum dapat diperiksa** | Server/GoPay tidak bisa dihubungi | Bukan berarti gagal; tombol periksa kembali |
+| **Tidak ditemukan** | Link salah / checkout tidak ada | Arahan menghubungi merchant |
+
+> Status **gagal/dibatalkan** sudah ada tampilannya, tetapi API GoPay yang dipakai hanya membaca mutasi sukses, sehingga gateway tidak pernah mengirim status tersebut.
+
+---
+
 ## 📡 API Reference
 
 Semua endpoint memerlukan autentikasi. Bisa lewat **Header** atau **Query Parameter**:
@@ -318,7 +489,7 @@ GET http://vps-ip:3000/create-qris?amount=25000&api_key=RAHASIA
 ```
 | Parameter | Tipe | Keterangan |
 |---|---|---|
-| `amount` | `number` | Nominal transaksi dalam Rupiah (wajib) |
+| `amount` | `number` | Nominal transaksi dalam Rupiah, bilangan bulat positif (wajib) |
 | `api_key` | `string` | API Key kamu |
 
 **Respon Sukses:**
@@ -330,12 +501,17 @@ GET http://vps-ip:3000/create-qris?amount=25000&api_key=RAHASIA
     "trx_id": "TRX-A3F8K2M9",
     "qris_url": "http://vps-ip:3000/qr/abc123xyz",
     "qris_code": "00020101021126...",
-    "amount": 25000,
+    "amount": 25100,
+    "base_amount": 25000,
+    "unique_code": 100,
     "expires_at": "2026-07-24T00:20:00.000Z",
     "expires_in": "5 menit"
   }
 }
 ```
+
+> [!IMPORTANT]
+> **Nominal unik hybrid.** Jika tidak ada checkout aktif (belum lunas & belum kedaluwarsa) dengan nominal yang sama, `amount` = nominal asli dan `unique_code` = 0. Jika sudah ada, nominal dinaikkan kelipatan **Rp100** (25.000 → 25.100 → 25.200, dst.) sampai unik, maksimal 20 slot; slot ke-21 ditolak dengan HTTP `409`. Pembeli membayar `amount`, jadi gunakan `amount` (bukan `base_amount`) untuk tagihan dan untuk `/check-payment`.
 
 > [!TIP]
 > Simpan `trx_id` yang dikembalikan. Gunakan nilai ini sebagai parameter `trx_id` saat memanggil `/check-payment` agar dua payment dengan nominal sama tidak saling klaim transaksi satu sama lain.
@@ -422,16 +598,34 @@ Gateway ini sangat fleksibel untuk diintegrasikan ke sistem toko online (PHP, La
 
 ```
 gopay-gateway/
-├── server.js                         # Express API Server & Logika Gateway
+├── server.js                         # Express API Server & Logika Gateway (QRIS, nominal unik, cek status)
+├── checkout.html                     # Halaman pembeli di /qr/:id (1 file untuk semua tampilan, lihat di bawah)
 ├── login.js                          # CLI Login OTP Interaktif Terminal (Encrypted)
 ├── sessionManager.js                 # Auto-Refresh Sesi & Token Manager (Encrypted)
-├── setup.sh                          # Script Omatisasi Install & Setup (Linux/cPanel)
-├── .env                              # File Konfigurasi Rahasia (Local)
+├── setup.sh                          # Script Otomatisasi Install & Setup (Linux/cPanel)
+├── package.json                      # Daftar dependency & script npm
+├── .env                              # File Konfigurasi Rahasia (Local, tidak di-commit)
 ├── .env.example                      # Template Konfigurasi
-├── .GOPAY_SESI_JANGAN_DIHAPUS.json   # File Sesi Aktif (Wajib Ada di VPS/cPanel)
+├── .GOPAY_SESI_JANGAN_DIHAPUS.json   # File Sesi Aktif (Wajib Ada di VPS/cPanel, tidak di-commit)
+├── .checkout-state.json              # Data checkout & status lunas (dibuat otomatis, tidak di-commit)
+├── docs/mockups/                     # Gambar mockup tampilan frontend untuk README
 ├── Dockerfile                        # Konfigurasi Docker
 └── docker-compose.yml                # Konfigurasi Docker Compose
 ```
+
+**Isi `checkout.html`.** Semua tampilan ada di satu file dan memakai URL yang sama (`/qr/<kode>`). Tampilan dipilih otomatis sesuai status dari server:
+
+| Tampilan | Status |
+|---|---|
+| Checkout QRIS (QR, nominal, timer) | `PENDING` |
+| Resi pembayaran berhasil (watermark LUNAS) | `PAID` |
+| Waktu pembayaran habis | `EXPIRED` |
+| Status belum dapat diperiksa | Gangguan jaringan / server |
+| Pembayaran tidak ditemukan | `NOT_FOUND` / 404 |
+| Pembayaran gagal / dibatalkan | `FAILED` / `CANCELLED` (tampilan tersedia, belum dikirim oleh gateway) |
+
+> [!NOTE]
+> `.checkout-state.json` menyimpan checkout agar link `/qr/<kode>` dan resi tetap bisa dibuka setelah server restart. Jika memakai Docker, tambahkan volume untuk file ini agar tidak hilang saat container dibuat ulang.
 
 ---
 

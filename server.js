@@ -11,6 +11,10 @@ const PORT = process.env.PORT || 3000;
 const MAX_LOGS = 100;
 const CLAIMED_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 jam
 const QRIS_EXPIRY_MS = 5 * 60 * 1000; // 5 menit
+// Nominal unik hybrid: checkout pertama memakai nominal asli; jika nominal itu masih
+// dipakai checkout aktif lain, tambahkan kelipatan bulat agar pembayaran tidak tertukar.
+const UNIQUE_AMOUNT_STEP = 100;
+const UNIQUE_AMOUNT_MAX_SLOTS = 20;
 const GOJEK_TRANSACTIONS_URL = 'https://api.gojekapi.com/merchant-analytics/v2/merchants/transactions';
 
 
@@ -232,9 +236,11 @@ app.get('/token-status', apiKeyAuth, async (req, res) => {
 
 // Buat QRIS Dinamis (Support GET query & POST body)
 app.all('/create-qris', apiKeyAuth, (req, res) => {
-    const amount = req.body?.amount || req.query?.amount;
-    if (!amount || isNaN(amount) || amount <= 0) {
-        return res.status(400).json({ success: false, message: 'Nominal pembayaran tidak valid (gunakan ?amount=...)' });
+    const rawAmount = req.body?.amount ?? req.query?.amount;
+    const baseAmount = typeof rawAmount === 'number' ? rawAmount
+        : (typeof rawAmount === 'string' && /^\d+$/.test(rawAmount.trim()) ? Number(rawAmount.trim()) : NaN);
+    if (!Number.isSafeInteger(baseAmount) || baseAmount <= 0) {
+        return res.status(400).json({ success: false, message: 'Nominal pembayaran tidak valid (gunakan bilangan bulat rupiah, misal ?amount=10000)' });
     }
 
     const staticTemplate = process.env.QRIS_STATIC;
@@ -242,7 +248,29 @@ app.all('/create-qris', apiKeyAuth, (req, res) => {
         return res.status(500).json({ success: false, message: 'QRIS_STATIC belum dikonfigurasi di .env' });
     }
 
+    // Nominal dianggap terpakai hanya oleh checkout yang belum lunas dan belum kedaluwarsa.
+    // Checkout kedaluwarsa hanya menerima transaksi sebelum batas waktunya, sehingga
+    // jendela waktunya tidak bertabrakan dengan checkout baru.
+    const nowMs = Date.now();
+    const reservedAmounts = new Set();
+    for (const item of qrisStore.values()) {
+        if (item.status !== 'PAID' && item.expiresAt.getTime() > nowMs) reservedAmounts.add(item.amount);
+    }
+    let amount = null;
+    for (let slot = 0; slot < UNIQUE_AMOUNT_MAX_SLOTS; slot++) {
+        const candidate = baseAmount + slot * UNIQUE_AMOUNT_STEP;
+        if (!reservedAmounts.has(candidate)) { amount = candidate; break; }
+    }
+    if (amount === null) {
+        logActivity('WARNING', `Nominal unik habis untuk Rp ${baseAmount}`);
+        return res.status(409).json({ success: false, message: 'Terlalu banyak checkout aktif dengan nominal ini. Coba lagi beberapa menit lagi.' });
+    }
+    const uniqueCode = amount - baseAmount;
+
     const dynamicCode = generateDynamicQRIS(staticTemplate, amount);
+    if (!dynamicCode) {
+        return res.status(500).json({ success: false, message: 'Gagal membuat QRIS dari QRIS_STATIC' });
+    }
     // The URL is a bearer capability: use a cryptographically random 128-bit token.
     let qrisId;
     do { qrisId = crypto.randomBytes(16).toString('base64url'); } while (qrisStore.has(qrisId));
@@ -252,7 +280,9 @@ app.all('/create-qris', apiKeyAuth, (req, res) => {
 
     qrisStore.set(qrisId, {
         data: dynamicCode,
-        amount: parseInt(amount, 10),
+        amount,
+        baseAmount,
+        uniqueCode,
         trxId,
         expiresAt,
         createdAt,
@@ -265,7 +295,8 @@ app.all('/create-qris', apiKeyAuth, (req, res) => {
     const protocol = req.protocol;
     const publicUrl = `${protocol}://${host}/qr/${qrisId}`;
 
-    logActivity('INFO', `QRIS Dinamis dibuat | TRX-ID: ${trxId} | Nominal: Rp ${amount}`);
+    logActivity('INFO', `QRIS Dinamis dibuat | TRX-ID: ${trxId} | Nominal: Rp ${amount}` +
+        (uniqueCode ? ` (asli Rp ${baseAmount} + kode unik Rp ${uniqueCode})` : ''));
 
     res.json({
         success: true,
@@ -274,7 +305,9 @@ app.all('/create-qris', apiKeyAuth, (req, res) => {
             trx_id: trxId,
             qris_url: publicUrl,
             qris_code: dynamicCode,
-            amount: parseInt(amount, 10),
+            amount,
+            base_amount: baseAmount,
+            unique_code: uniqueCode,
             expires_at: expiresAt.toISOString(),
             expires_in: '5 menit'
         }
