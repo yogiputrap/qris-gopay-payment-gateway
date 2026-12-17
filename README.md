@@ -90,8 +90,8 @@ Halaman pembeli siap pakai, dioptimalkan untuk layar ponsel. Semua tampilan ada 
 
 ### 1. Clone & Install Dependencies
 ```bash
-git clone https://github.com/ahmadzakiyox/gopay-api-gateaway.git
-cd gopay-api-gateaway
+git clone https://github.com/yogiputrap/qris-gopay-payment-gateway.git
+cd qris-gopay-payment-gateway
 npm install
 ```
 
@@ -136,8 +136,8 @@ sudo apt install -y nodejs
 ### 📍 Langkah 2: Setup Project & Login OTP Pertama Kali
 ```bash
 # Clone repository
-git clone https://github.com/ahmadzakiyox/gopay-api-gateaway.git
-cd gopay-api-gateaway
+git clone https://github.com/yogiputrap/qris-gopay-payment-gateway.git
+cd qris-gopay-payment-gateway
 
 # Install dependencies
 npm install
