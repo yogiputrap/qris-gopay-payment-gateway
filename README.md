@@ -1,6 +1,10 @@
 # QRIS GoPay Payment Gateway — QRIS Dinamis & Cek Mutasi Otomatis (Node.js)
 
 <p align="center">
+  <img src="docs/social-preview.png" alt="QRIS GoPay Payment Gateway: QRIS dinamis, nominal unik, cek mutasi otomatis, halaman checkout dan resi" width="100%" />
+</p>
+
+<p align="center">
   <img src="https://img.shields.io/badge/Node.js-18.x-339933?logo=nodedotjs&logoColor=white" alt="Node.js" />
   <img src="https://img.shields.io/badge/Express-4.x-000000?logo=express&logoColor=white" alt="Express" />
   <img src="https://img.shields.io/badge/Auth-OTP%20Based-00AED9" alt="OTP Auth" />
