@@ -1,0 +1,3 @@
+# Halaman checkout berisi logo inline (base64) sehingga ukurannya besar;
+# jangan hitung sebagai bahasa utama repo agar terdeteksi sebagai JavaScript.
+checkout.html linguist-detectable=false
